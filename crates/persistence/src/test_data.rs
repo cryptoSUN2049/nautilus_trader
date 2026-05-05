@@ -18,8 +18,9 @@
 //! Exposed to Python via the persistence PyO3 module so Python tests can exercise
 //! custom data write/query roundtrips.
 
+use indexmap::IndexMap;
 use nautilus_core::{Params, UnixNanos};
-use nautilus_model::identifiers::InstrumentId;
+use nautilus_model::{identifiers::InstrumentId, types::Price};
 use nautilus_persistence_macros::custom_data;
 
 /// A simple Rust custom data type for roundtrip testing.
@@ -56,6 +57,15 @@ pub struct RustTestParamsCustomData {
     pub ts_init: UnixNanos,
 }
 
+/// Rust custom data type that exercises typed map field support in the macro.
+#[custom_data(pyo3)]
+pub struct RustTestPriceMapCustomData {
+    pub name: String,
+    pub prices: IndexMap<InstrumentId, Price>,
+    pub ts_event: UnixNanos,
+    pub ts_init: UnixNanos,
+}
+
 #[cfg(test)]
 mod tests {
     use arrow::datatypes::DataType;
@@ -84,5 +94,13 @@ mod tests {
         let params_field = schema.field_with_name("params").unwrap();
 
         assert_eq!(params_field.data_type(), &DataType::Utf8);
+    }
+
+    #[rstest]
+    fn test_rust_test_price_map_custom_data_schema_uses_utf8_for_prices() {
+        let schema = RustTestPriceMapCustomData::get_schema(None);
+        let prices_field = schema.field_with_name("prices").unwrap();
+
+        assert_eq!(prices_field.data_type(), &DataType::Utf8);
     }
 }

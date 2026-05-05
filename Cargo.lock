@@ -6228,6 +6228,7 @@ dependencies = [
  "criterion",
  "datafusion",
  "futures",
+ "indexmap 2.14.0",
  "itertools 0.14.0",
  "log",
  "nautilus-common",

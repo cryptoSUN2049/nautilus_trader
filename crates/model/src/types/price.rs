@@ -776,8 +776,8 @@ impl<'de> Deserialize<'de> for Price {
     where
         D: Deserializer<'de>,
     {
-        let price_str: &str = Deserialize::deserialize(deserializer)?;
-        let price: Self = price_str.into();
+        let price_str = String::deserialize(deserializer)?;
+        let price: Self = price_str.as_str().into();
         Ok(price)
     }
 }

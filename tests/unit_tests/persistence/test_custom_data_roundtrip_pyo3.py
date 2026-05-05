@@ -299,6 +299,96 @@ def test_rust_params_custom_data_roundtrip(tmp_path):
     )
 
 
+def test_rust_price_map_custom_data_roundtrip(tmp_path):
+    """
+    Test RustTestPriceMapCustomData roundtrip via catalog.
+    """
+    from nautilus_trader.core.nautilus_pyo3 import ParquetDataCatalog
+    from nautilus_trader.core.nautilus_pyo3.model import CustomData
+    from nautilus_trader.core.nautilus_pyo3.model import DataType
+    from nautilus_trader.core.nautilus_pyo3.model import register_custom_data_class
+    from nautilus_trader.core.nautilus_pyo3.persistence import RustTestPriceMapCustomData
+
+    register_custom_data_class(RustTestPriceMapCustomData)
+    catalog_path = tmp_path / "catalog_price_map"
+    catalog_path.mkdir(parents=True, exist_ok=True)
+    pyo3_catalog = ParquetDataCatalog(str(catalog_path))
+
+    metadata = {"source": "unit-test", "kind": "price-map"}
+    data_type = DataType("RustTestPriceMapCustomData", metadata, None)
+    original_prices = [
+        {
+            "AUD/USD.SIM": "1.23456",
+            "BTCUSDT.BINANCE": "65432.10",
+        },
+        {
+            "BTCUSDT.BINANCE": "65433.20",
+            "AUD/USD.SIM": "1.23457",
+        },
+    ]
+    original_data = [
+        RustTestPriceMapCustomData("first", original_prices[0], 10, 10),
+        RustTestPriceMapCustomData("second", original_prices[1], 20, 20),
+    ]
+    wrapped = [CustomData(data_type, item) for item in original_data]
+
+    for expected, item in zip(original_prices, original_data, strict=True):
+        assert item.prices == expected
+
+    pyo3_catalog.write_custom_data(wrapped)
+
+    result = pyo3_catalog.query(
+        "RustTestPriceMapCustomData",
+        None,
+        None,
+        None,
+        None,
+        None,
+        True,
+    )
+
+    roundtripped = []
+
+    for item in result:
+        assert isinstance(item, CustomData), f"Expected CustomData, found {type(item)}"
+        inner = item.data
+        assert isinstance(inner, RustTestPriceMapCustomData), (
+            f"Expected RustTestPriceMapCustomData in .data, found {type(inner)}"
+        )
+        assert isinstance(inner.prices, dict)
+        roundtripped.append(inner)
+
+    assert len(roundtripped) == len(original_data)
+
+    for item in result:
+        assert item.data_type.type_name == "RustTestPriceMapCustomData"
+        assert item.data_type.metadata == metadata
+        assert item.data_type.identifier is None
+
+    for expected, expected_prices, actual in zip(
+        original_data,
+        original_prices,
+        roundtripped,
+        strict=True,
+    ):
+        assert expected.name == actual.name
+        assert actual.prices == expected_prices
+        assert expected.ts_event == actual.ts_event
+        assert expected.ts_init == actual.ts_init
+
+    def assert_price_map_data(orig, rt):
+        assert orig.name == rt.name
+        assert rt.prices == orig.prices
+        assert orig.ts_event == rt.ts_event
+        assert orig.ts_init == rt.ts_init
+
+    _assert_custom_data_json_roundtrip(
+        result,
+        RustTestPriceMapCustomData,
+        assert_price_map_data,
+    )
+
+
 def test_python_only_customdataclass_pyo3_roundtrip(tmp_path):
     """
     Test Python-only custom data via customdataclass_pyo3 and

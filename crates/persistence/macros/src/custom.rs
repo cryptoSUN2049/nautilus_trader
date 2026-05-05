@@ -33,7 +33,8 @@
 //! - Struct must have named fields
 //! - Must include `ts_event` and `ts_init` fields (e.g. `nautilus_core::UnixNanos`)
 //! - Supported field types: InstrumentId, AccountId, Currency, BarType, Params, UnixNanos, f64,
-//!   f32, bool, String, u64, i64, u32, i32, `Vec<f64>`, `Vec<u8>`
+//!   f32, bool, String, u64, i64, u32, i32, `Vec<f64>`, `Vec<u8>`,
+//!   `IndexMap<InstrumentId, Price>`
 //!
 //! # Options
 //!
@@ -63,12 +64,17 @@ use syn::{
     parse2,
 };
 
+/// Returns the path for a type, if it is a path type.
+fn type_path(ty: &Type) -> Option<&syn::Path> {
+    match ty {
+        Type::Path(p) => Some(&p.path),
+        _ => None,
+    }
+}
+
 /// Last path segment of a type (e.g. "InstrumentId", "UnixNanos", "f64").
 fn type_last_segment(ty: &Type) -> Option<String> {
-    let path = match ty {
-        Type::Path(p) => &p.path,
-        _ => return None,
-    };
+    let path = type_path(ty)?;
     path.segments.last().map(|s| s.ident.to_string())
 }
 
@@ -101,9 +107,51 @@ fn vec_inner_type(ty: &Type) -> Option<&Type> {
     }
 }
 
+/// Extracts key/value types from IndexMap<K, V>.
+fn indexmap_key_value_types(ty: &Type) -> Option<(&Type, &Type)> {
+    let path = type_path(ty)?;
+    let seg = path.segments.last()?;
+    if seg.ident != "IndexMap" {
+        return None;
+    }
+    let args = match &seg.arguments {
+        syn::PathArguments::AngleBracketed(a) => &a.args,
+        _ => return None,
+    };
+
+    if args.len() != 2 {
+        return None;
+    }
+
+    let key = match &args[0] {
+        syn::GenericArgument::Type(t) => t,
+        _ => return None,
+    };
+    let value = match &args[1] {
+        syn::GenericArgument::Type(t) => t,
+        _ => return None,
+    };
+
+    Some((key, value))
+}
+
+/// Returns true for IndexMap<InstrumentId, Price>.
+fn is_indexmap_instrument_id_price(ty: &Type) -> bool {
+    let Some((key, value)) = indexmap_key_value_types(ty) else {
+        return false;
+    };
+
+    type_last_segment(key).as_deref() == Some("InstrumentId")
+        && type_last_segment(value).as_deref() == Some("Price")
+}
+
 /// Returns (outer_type, inner_type) for Vec<T>: ("Vec", "f64") or ("Vec", "u8").
 /// For non-Vec types, returns (seg, seg) where seg is the last path segment.
 fn type_for_macro(ty: &Type) -> Option<(String, String)> {
+    if is_indexmap_instrument_id_price(ty) {
+        return Some(("IndexMap".to_string(), "InstrumentIdPrice".to_string()));
+    }
+
     if let Some(inner) = vec_inner_type(ty) {
         let inner_seg = type_last_segment(inner)?;
         return Some(("Vec".to_string(), inner_seg));
@@ -123,6 +171,7 @@ fn use_string_extract(ty: &Type) -> bool {
                 | ("BarType", "BarType")
                 | ("Params", "Params")
                 | ("String", "String")
+                | ("IndexMap", "InstrumentIdPrice")
         )
     } else {
         false
@@ -146,6 +195,11 @@ fn arrow_type_for_rust_type(ty: &Type) -> Option<(TokenStream, TokenStream, Toke
             quote! { arrow::datatypes::DataType::List(std::sync::Arc::new(arrow::datatypes::Field::new("item", arrow::datatypes::DataType::Float64, true))) },
             quote! { arrow::array::ListArray },
             quote! { arrow::array::ListArray },
+        ),
+        ("IndexMap", "InstrumentIdPrice") => (
+            quote! { arrow::datatypes::DataType::Utf8 },
+            quote! { arrow::array::StringArray },
+            quote! { arrow::array::StringArray },
         ),
         _ if outer == inner => match outer.as_str() {
             "InstrumentId" | "AccountId" | "Currency" | "BarType" | "Params" => (
@@ -212,6 +266,14 @@ fn encode_field_expr(field_name: &syn::Ident, ty: &Type) -> Option<TokenStream> 
             }
             builder.append(true);
         }),
+        ("IndexMap", "InstrumentIdPrice") => Some(quote! {
+            let value = serde_json::to_string(&item.#name).map_err(|e| {
+                arrow::error::ArrowError::InvalidArgumentError(
+                    format!("failed to serialize IndexMap<InstrumentId, Price> field '{}': {e}", stringify!(#name)),
+                )
+            })?;
+            builder.append_value(value);
+        }),
         _ if outer == inner => match outer.as_str() {
             "InstrumentId" | "AccountId" | "Currency" | "BarType" => {
                 Some(quote! { builder.append_value(item.#name.to_string()); })
@@ -259,6 +321,14 @@ fn decode_field_rhs(
                 (0..float_arr.len()).map(|j| float_arr.value(j)).collect::<Vec<f64>>()
             }
         }),
+        ("IndexMap", "InstrumentIdPrice") => Some(quote! {
+            serde_json::from_str::<#ty>(#col.value(i)).map_err(|e| {
+                nautilus_serialization::arrow::EncodingError::ParseError(
+                    stringify!(#name),
+                    format!("row {i}: {e}"),
+                )
+            })?
+        }),
         _ if outer == inner => match outer.as_str() {
             "InstrumentId" | "AccountId" | "Currency" | "BarType" => Some(quote! {
                 std::str::FromStr::from_str(#col.value(i)).map_err(|e| nautilus_serialization::arrow::EncodingError::ParseError(
@@ -295,6 +365,9 @@ fn encode_builder_for_field(ty: &Type, len_var: &syn::Ident) -> Option<TokenStre
         ("Vec", "f64") => Some(quote! {
             let mut builder = arrow::array::ListBuilder::new(arrow::array::Float64Builder::new());
         }),
+        ("IndexMap", "InstrumentIdPrice") => {
+            Some(quote! { let mut builder = arrow::array::StringBuilder::new(); })
+        }
         _ if outer == inner => match outer.as_str() {
             "InstrumentId" | "AccountId" | "Currency" | "BarType" | "Params" | "String" => {
                 Some(quote! { let mut builder = arrow::array::StringBuilder::new(); })
@@ -324,6 +397,10 @@ fn py_param_ty(ty: &Type) -> Option<TokenStream> {
         return Some(quote! { pyo3::Py<pyo3::types::PyDict> });
     }
 
+    if outer == "IndexMap" && inner == "InstrumentIdPrice" {
+        return Some(quote! { pyo3::Py<pyo3::types::PyDict> });
+    }
+
     if outer == "Vec" && inner == "u8" {
         return Some(quote! { Vec<u8> });
     }
@@ -348,6 +425,32 @@ fn py_field_init(ident: &syn::Ident, ty: &Type) -> Option<TokenStream> {
             pyo3::Python::attach(|py| nautilus_core::from_pydict(py, #name))?.unwrap_or_default()
         });
     }
+
+    if outer == "IndexMap" && inner == "InstrumentIdPrice" {
+        return Some(quote! {
+            pyo3::Python::attach(|py| -> pyo3::PyResult<#ty> {
+                let dict = #name.bind(py);
+                let mut map = <#ty>::new();
+
+                for (key, value) in dict.iter() {
+                    let instrument_id = key.extract::<nautilus_model::identifiers::InstrumentId>()
+                        .or_else(|_| {
+                            let key_str = key.str()?;
+                            std::str::FromStr::from_str(key_str.to_str()?)
+                                .map_err(nautilus_core::python::to_pyvalue_err)
+                        })?;
+                    let price = value.extract::<nautilus_model::types::Price>()
+                        .or_else(|_| {
+                            let value_str = value.str()?;
+                            std::str::FromStr::from_str(value_str.to_str()?)
+                                .map_err(nautilus_core::python::to_pyvalue_err)
+                        })?;
+                    map.insert(instrument_id, price);
+                }
+                Ok(map)
+            })?
+        });
+    }
     Some(quote! { #name })
 }
 
@@ -360,6 +463,10 @@ fn py_getter_ret_ty(ty: &Type) -> Option<TokenStream> {
     }
 
     if outer == inner && outer == "Params" {
+        return Some(quote! { pyo3::PyResult<pyo3::Py<pyo3::types::PyDict>> });
+    }
+
+    if outer == "IndexMap" && inner == "InstrumentIdPrice" {
         return Some(quote! { pyo3::PyResult<pyo3::Py<pyo3::types::PyDict>> });
     }
     Some(quote! { #ty })
@@ -378,6 +485,18 @@ fn py_getter_body(ident: &syn::Ident, ty: &Type) -> Option<TokenStream> {
         return Some(quote! { pyo3::Python::attach(|py| self.#name.to_pydict(py)) });
     }
 
+    if outer == "IndexMap" && inner == "InstrumentIdPrice" {
+        return Some(quote! {
+            pyo3::Python::attach(|py| {
+                let dict = pyo3::types::PyDict::new(py);
+                for (key, value) in &self.#name {
+                    dict.set_item(key.to_string(), value.to_string())?;
+                }
+                Ok(dict.into())
+            })
+        });
+    }
+
     if outer == "Vec" || outer == "String" {
         return Some(quote! { self.#name.clone() });
     }
@@ -388,7 +507,9 @@ fn py_getter_body(ident: &syn::Ident, ty: &Type) -> Option<TokenStream> {
 fn encode_finish_builder(ty: &Type) -> Option<TokenStream> {
     let (outer, inner) = type_for_macro(ty)?;
     match (outer.as_str(), inner.as_str()) {
-        ("Vec", "u8" | "f64") => Some(quote! { std::sync::Arc::new(builder.finish()) }),
+        ("Vec", "u8" | "f64") | ("IndexMap", "InstrumentIdPrice") => {
+            Some(quote! { std::sync::Arc::new(builder.finish()) })
+        }
         _ if outer == inner => match outer.as_str() {
             "InstrumentId" | "AccountId" | "Currency" | "BarType" | "Params" | "String" => {
                 Some(quote! { std::sync::Arc::new(builder.finish()) })
@@ -1025,7 +1146,7 @@ pub fn expand_custom_data(attr: TokenStream, item: TokenStream) -> TokenStream {
             return syn::Error::new_spanned(
                 ty,
                 format!(
-                    "#[custom_data] does not support field type for '{ident}'; supported: InstrumentId, AccountId, Currency, BarType, Params, UnixNanos, f64, f32, bool, String, u64, i64, u32, i32, Vec<f64>, Vec<u8>"
+                    "#[custom_data] does not support field type for '{ident}'; supported: InstrumentId, AccountId, Currency, BarType, Params, UnixNanos, f64, f32, bool, String, u64, i64, u32, i32, Vec<f64>, Vec<u8>, IndexMap<InstrumentId, Price>"
                 ),
             )
             .to_compile_error();
